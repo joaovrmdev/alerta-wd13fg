@@ -17,7 +17,7 @@ for o in alvos:
     o.motivos = [f"{o.desconto}% de desconto"]
     print(f"\n### {o.titulo[:70]} — {c.brl(o.preco)} ({o.desconto}% off, {o.loja}) | faixa Promobit {o.faixa_promobit}")
     faixa = o.faixa_promobit
-    for rotulo, f in (("SEM faixa", None), ("COM faixa", faixa)):
+    for rotulo, f in (("COM faixa+conta", faixa),):
         o.faixa_promobit = f
         t0 = time.time()
         a = c.analisa(o, estado, agora, teste=True)  # teste: sem contraprova, para comparar só a 1ª análise

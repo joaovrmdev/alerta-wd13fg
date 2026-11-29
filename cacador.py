@@ -494,8 +494,14 @@ def descreve(o: Oferta, agora: datetime) -> str:
     if o.vendido_por:
         linhas.append(f"Vendido por: {o.vendido_por}")
     if o.faixa_promobit:
-        linhas.append(f"Faixa de preço registrada pelo Promobit para este produto: menor {brl(o.faixa_promobit[0])}, "
-                      f"maior {brl(o.faixa_promobit[1])}")
+        menor, maior = o.faixa_promobit
+        posicao = ""
+        if o.preco:  # já calculado: modelos mais simples usam melhor a referência quando a conta vem pronta
+            acima = round((o.preco / menor - 1) * 100)
+            posicao = (f" — o preço anunciado é {'o menor já registrado' if acima <= 0 else f'{acima}% acima do menor'}"
+                       f" e {round((1 - o.preco / maior) * 100)}% abaixo do maior")
+        linhas.append(f"Faixa de preço registrada pelo Promobit para este produto: menor {brl(menor)}, "
+                      f"maior {brl(maior)}{posicao}")
     if o.publicado:
         linhas.append(f"Publicado em: {o.publicado.astimezone(BRT):%d/%m/%Y %H:%M}")
     if o.texto:
