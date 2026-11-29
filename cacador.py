@@ -683,30 +683,40 @@ def deepseek(o: Oferta, agora: datetime, extra: str, var: dict) -> dict:
              "thinking": {"type": "enabled" if pensar else "disabled"}}
     if var.get("pesquisa", True):
         corpo["tools"] = [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]
-    r = requests.post("https://api.deepseek.com/anthropic/v1/messages", json=corpo, timeout=150,
-                      headers={"x-api-key": chave, "anthropic-version": "2023-06-01",
-                               "Content-Type": "application/json"})
-    if r.status_code in (401, 403):
-        raise SemIA(f"o DeepSeek recusou a chave (HTTP {r.status_code})")
-    if r.status_code == 402:
-        raise SemIA("acabou o saldo do DeepSeek (HTTP 402)")
-    if r.status_code >= 400:
-        raise RuntimeError(f"HTTP {r.status_code} {r.text[:160]}")
-    d = r.json()
-    texto = "".join(b.get("text", "") for b in d.get("content") or [] if b.get("type") == "text")
-    dados = extrai_json(texto)
-    if not dados or "veredito" not in dados or "nota" not in dados:
-        raise RuntimeError(f"resposta sem o JSON pedido: {texto[:120]!r}")
+    uso = {"entrada": 0, "cache": 0, "saida": 0, "pensamento": 0, "buscas": 0,
+           "raciocinio": "ligado" if pensar else "desligado"}
+    dados, motivo = None, ""
+    for tentativa in range(2):  # com raciocínio + pesquisa, às vezes ele termina só no "vou pesquisar...": repete 1x
+        r = requests.post("https://api.deepseek.com/anthropic/v1/messages", json=corpo, timeout=150,
+                          headers={"x-api-key": chave, "anthropic-version": "2023-06-01",
+                                   "Content-Type": "application/json"})
+        if r.status_code in (401, 403):
+            raise SemIA(f"o DeepSeek recusou a chave (HTTP {r.status_code})")
+        if r.status_code == 402:
+            raise SemIA("acabou o saldo do DeepSeek (HTTP 402)")
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code} {r.text[:160]}")
+        d = r.json()
+        u = d.get("usage") or {}
+        ferramentas = u.get("server_tool_use") or {}
+        uso["entrada"] += u.get("input_tokens", 0)
+        uso["cache"] += u.get("cache_read_input_tokens", 0)
+        uso["saida"] += u.get("output_tokens", 0)
+        uso["buscas"] += ferramentas.get("web_search_requests") or ferramentas.get("tool_search") or 0
+        texto = "".join(b.get("text", "") for b in d.get("content") or [] if b.get("type") == "text")
+        dados = extrai_json(texto)
+        if dados and "veredito" in dados and "nota" in dados:
+            break
+        tipos = ",".join(str(b.get("type")) for b in d.get("content") or [])
+        motivo = f"stop_reason={d.get('stop_reason')} blocos=[{tipos}] texto={texto[:90]!r}"
+        print(f"      [DeepSeek] resposta sem o JSON (tentativa {tentativa + 1}): {motivo}")
+        dados = None
+    if not dados:
+        raise RuntimeError(f"resposta sem o JSON pedido: {motivo}")
     try:
         dados["nota"] = int(round(float(dados["nota"])))
     except (TypeError, ValueError):
         raise RuntimeError(f"nota inválida: {dados.get('nota')!r}") from None
-    u = d.get("usage") or {}
-    ferramentas = u.get("server_tool_use") or {}
-    uso = {"entrada": u.get("input_tokens", 0), "cache": u.get("cache_read_input_tokens", 0),
-           "saida": u.get("output_tokens", 0), "pensamento": 0,
-           "buscas": ferramentas.get("web_search_requests") or ferramentas.get("tool_search") or 0,
-           "raciocinio": "ligado" if pensar else "desligado"}
     dados["_modelo"] = corpo["model"]
     dados["_uso"] = uso
     dados["_custo"] = custo_deepseek(uso, agora)
