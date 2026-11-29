@@ -192,7 +192,7 @@ def cupom_de(valor) -> str:
     if isinstance(valor, dict):
         valor = next((v for k, v in valor.items() if re.search(r"(?i)code|codigo|cupom|coupon", k)
                       and isinstance(v, str)), "")
-    valor = str(valor or "").strip()
+    valor = str(valor or "").strip(" ,;.:")
     return valor if 2 <= len(valor) <= 40 and " " not in valor else ""
 
 
@@ -201,7 +201,7 @@ def cupom_de(valor) -> str:
 RASTREIO = re.compile(r"(?i)^(utm_.*|tag|ref|ref_.*|linkcode|linkid|ascsubtag|creative|creativeasin|camp|"
                       r"partner_id|promoter_id|aff.*|af_.*|afsrc|clickref.*|pref\d|matt_.*|smid|psc|th|"
                       r"sourceid|gclid|fbclid|ranmid|raneaid|ransiteid|siteid|mkt_.*|cmpid|smtt|"
-                      r"spm|scm|sk|aff_trace_key|terminal_id|dp|social_share|share_id)$")
+                      r"spm|scm|sk|aff_trace_key|terminal_id|dp|social_share|share_id|cq_.*|forceinapp)$")
 # Redirecionadores de afiliado: o destino vem num parâmetro
 EMBRULHO = {"awin1.com": "ued", "linksynergy.com": "murl", "lomadee.com": "url", "admitad.com": "ulp",
             "tradedoubler.com": "url", "rakuten.com": "murl"}
@@ -237,6 +237,8 @@ def limpa_link(url: str, seguir: bool = True) -> str:
             return f"https://{partes.netloc}/dp/{m.group(1)}"
     if "magazineluiza.com.br" in host and "/divulgador/oferta/" in caminho:
         caminho = caminho.replace("/divulgador/oferta/", "/p/")  # loja do divulgador -> página do produto
+    if "shopee." in host:  # o produto está todo no caminho; a query é só rastreio
+        return urlunsplit((partes.scheme, partes.netloc, caminho, "", ""))
     query = urlencode([(k, v) for k, v in parse_qsl(partes.query, keep_blank_values=True) if not RASTREIO.match(k)])
     return urlunsplit((partes.scheme, partes.netloc, caminho, query, ""))
 
@@ -250,10 +252,12 @@ def link_da_loja(o: Oferta) -> str:
     m = re.search(r"\bl\s*=\s*'(https?://[^']+)'", pagina)
     if not m:
         return ""
-    destino = html.unescape(m.group(1))
-    if "promobit.com.br" in urlsplit(destino).netloc:  # seleção/página do próprio Promobit
+    limpo = limpa_link(html.unescape(m.group(1)))
+    partes = urlsplit(limpo)
+    # seleção do próprio Promobit ou vitrine do afiliado (ex.: mercadolivre.com.br/social/promobit) não é produto
+    if "promobit.com.br" in partes.netloc or re.search(r"(?i)/social/|promobit", partes.path):
         return ""
-    return limpa_link(destino)
+    return limpo
 
 
 def gatry_lista(sopa: BeautifulSoup) -> list[Oferta]:
