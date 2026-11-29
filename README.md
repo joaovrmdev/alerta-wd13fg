@@ -148,6 +148,9 @@ Para isso não chegar ao grupo:
 
 - `ler_comentarios`: lê a página do post no Promobit e manda para a IA quem vende e os comentários dos usuários
   ("frete mais caro que a cama"). É grátis.
+- Na mesma página vem a faixa de preço que o Promobit registrou para o produto (menor e maior; aparece em mais
+  ou menos 6 de cada 10 posts). Ela vai na pergunta já com a conta feita ("o preço anunciado é 78% acima do menor
+  e 12% abaixo do maior"), e o prompt manda usar isso como referência principal e pesquisar só o que faltar.
 - Critérios fixos no prompt: custo total (frete, cupom, variação) e evidência concreta para chamar de bug.
 - `gemini.segunda_opiniao_bug`: todo "bug provável" com nota de aviso passa por uma contraprova, uma segunda
   análise que procura explicações que não sejam erro. Só vai como bug se as duas concordarem. Bug é raro, então
