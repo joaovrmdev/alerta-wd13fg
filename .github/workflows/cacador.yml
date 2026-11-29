@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       modo:
-        description: "verificar = rodada normal | teste = manda a análise do melhor candidato agora | grupo = descobre o ID do grupo do Telegram"
+        description: "verificar = rodada normal | teste = manda a análise do melhor candidato agora | grupo = descobre o ID do grupo do Telegram | comparacao = relatório Gemini x DeepSeek agora"
         type: choice
-        options: [verificar, teste, grupo]
+        options: [verificar, teste, grupo, comparacao]
         default: verificar
 
 permissions:
@@ -31,6 +31,7 @@ jobs:
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       TELEGRAM_CHAT_ID_CACADOR: ${{ secrets.TELEGRAM_CHAT_ID_CACADOR }}  # opcional: grupo que recebe as ofertas
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}  # opcional: comparação com o DeepSeek
       DEPURAR: ${{ github.event_name == 'pull_request' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +50,14 @@ jobs:
           key: cacador-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: cacador-
 
+      - name: Recupera o histórico do radar
+        if: ${{ inputs.modo != 'grupo' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: estado-radar
+          key: radar-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: radar-
+
       - name: Procura preço bugado
         run: python cacador.py "$MODO"
 
@@ -61,17 +70,9 @@ jobs:
 
       # Radar de preços (radar.py): lê o catálogo das lojas direto, no máximo a cada 30 minutos
       # (o intervalo fica no radar.json). Tem histórico próprio, guardado só quando a leitura acontece.
-      - name: Recupera o histórico do radar
-        if: ${{ !cancelled() && inputs.modo != 'grupo' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: estado-radar
-          key: radar-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: radar-
-
       - name: Radar de preços nas lojas
         id: radar
-        if: ${{ !cancelled() && inputs.modo != 'grupo' }}
+        if: ${{ !cancelled() && inputs.modo != 'grupo' && inputs.modo != 'comparacao' }}
         continue-on-error: true
         run: python radar.py "$MODO"
 

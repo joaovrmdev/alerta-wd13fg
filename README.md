@@ -155,6 +155,34 @@ Para isso não chegar ao grupo:
 - `nota_minima_bug`: régua própria para bug (4). A IA dá nota baixa a bug absurdo porque a loja tende a
   cancelar, mas pedir não custa nada; a mensagem mostra a chance de a loja honrar. Promoção segue `nota_minima`.
 
+### Comparação Gemini × DeepSeek (`comparacao`)
+
+Para decidir se vale trocar de IA, o DeepSeek pode analisar **as mesmas ofertas** que o Gemini, ao mesmo tempo
+e só para registro: quem decide o que vai para o grupo continua sendo o Gemini.
+
+1. Crie a chave em platform.deepseek.com e cadastre o secret `DEEPSEEK_API_KEY` (nunca num arquivo do repositório).
+2. Pronto: a partir da próxima rodada, cada análise do caçador e do radar roda também em duas versões do
+   DeepSeek Flash, com a pesquisa na web do próprio DeepSeek: `DeepSeek pensando` (raciocínio ligado, faz várias
+   buscas) e `DeepSeek rápido` (sem raciocínio). Se parecer bug, cada uma faz a própria contraprova.
+3. Todo dia, depois de `relatorio_hora` (22h), chega só para você o relatório das últimas 24h: quanto cada IA
+   gastou nas mesmas análises, em quantas ela concordou com o Gemini sobre postar ou não, e a lista das ofertas
+   em que discordaram (com link) para você julgar quem acertou. **Actions → Caçador → Run workflow** com
+   `comparacao` manda o relatório na hora, com tudo dos últimos `dias` (7). No `teste`, chega também a nota de
+   cada IA para a oferta testada.
+
+Freios: a comparação desliga sozinha depois de `ate` (6/12), para em `max_por_dia` (80) análises por versão,
+pausa no dia se o saldo do DeepSeek acabar e nunca segura o caçador (espera no máximo `espera_segundos`).
+Os custos usam a tabela `precos_ia` (o Gemini 3.8 Flash dobra de preço em 1º/1/2027; o DeepSeek cobra o dobro
+no horário de pico, 22h–1h e 3h–7h de Brasília em dias úteis). Para desligar: `"ativa": false`.
+
+### Link direto do produto (`link_direto`)
+
+Nas ofertas do Promobit, o botão do site passa por uma página de redirecionamento com o link de afiliado deles.
+O caçador lê o destino dessa página e manda no grupo o **link do produto na loja**, sem o afiliado e sem
+parâmetros de rastreio (Amazon vira `amazon.com.br/dp/<código>`, Awin vira o link da KaBuM etc.), na palavra
+"🔗 Link". Se o post tem cupom, ele aparece na mensagem. Quando não dá para achar o produto (seleções, vitrines
+de afiliado, Gatry e canal do Pelando), o link é o do post, com "(post no …)". O radar já manda o link da loja.
+
 ### Mandar as ofertas para um grupo do Telegram
 
 As ofertas do caçador podem ir para um grupo; os avisos técnicos (IA fora do ar, fontes falhando) continuam

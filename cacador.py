@@ -22,8 +22,10 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as TempoEsgotado
 from pathlib import Path
-from urllib.parse import quote, urljoin
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -39,6 +41,7 @@ except ImportError:  # pragma: no cover
 BASE = Path(__file__).resolve().parent
 CFG = json.loads((BASE / "cacador.json").read_text(encoding="utf-8"))
 ARQ_ESTADO = BASE / "estado-cacador" / "estado.json"
+ARQ_RADAR = BASE / "estado-radar" / "radar.json"  # só leitura: comparações das IAs feitas pelo radar
 BRT = timezone(timedelta(hours=-3))
 DEPURAR = bool(os.getenv("DEPURAR"))
 SIMULAR = False
@@ -61,6 +64,8 @@ class Oferta:
     motivos: list[str] = field(default_factory=list)
     vendido_por: str = ""                                    # da página do post (Promobit)
     comentarios: list[str] = field(default_factory=list)     # comentários de usuários no post
+    link_loja: str = ""                                      # link direto do produto na loja (sem o Promobit)
+    cupom: str = ""                                          # código de cupom informado no post
 
     @property
     def chave(self) -> str:
@@ -175,11 +180,84 @@ def promobit(cfg: dict) -> list[Oferta]:
                 url=f"https://www.promobit.com.br/oferta/{o.get('offer_slug')}/",
                 preco=preco, preco_antigo=antigo, desconto=desconto, loja=o.get("store_name"),
                 engajamento=int(o.get("offer_likes") or 0), publicado=quando(o.get("offer_published")),
-                texto=limpa_html(str(descricao))[:1200]))
+                texto=limpa_html(str(descricao))[:1200], cupom=cupom_de(o.get("offer_coupon"))))
         after = d.get("after")
         if not after or not lista:
             break
     return out
+
+
+def cupom_de(valor) -> str:
+    """O campo de cupom da API do Promobit pode vir como texto ou como objeto."""
+    if isinstance(valor, dict):
+        valor = next((v for k, v in valor.items() if re.search(r"(?i)code|codigo|cupom|coupon", k)
+                      and isinstance(v, str)), "")
+    valor = str(valor or "").strip(" ,;.:")
+    return valor if 2 <= len(valor) <= 40 and " " not in valor else ""
+
+
+# ----------------------------------------------------------------- link da loja
+# Parâmetros de rastreio e de afiliado que saem do link (o resto fica: alguns escolhem a variação do produto)
+RASTREIO = re.compile(r"(?i)^(utm_.*|tag|ref|ref_.*|linkcode|linkid|ascsubtag|creative|creativeasin|camp|"
+                      r"partner_id|promoter_id|aff.*|af_.*|afsrc|clickref.*|pref\d|matt_.*|smid|psc|th|"
+                      r"sourceid|gclid|fbclid|ranmid|raneaid|ransiteid|siteid|mkt_.*|cmpid|smtt|"
+                      r"spm|scm|sk|aff_trace_key|terminal_id|dp|social_share|share_id|cq_.*|forceinapp)$")
+# Redirecionadores de afiliado: o destino vem num parâmetro
+EMBRULHO = {"awin1.com": "ued", "linksynergy.com": "murl", "lomadee.com": "url", "admitad.com": "ulp",
+            "tradedoubler.com": "url", "rakuten.com": "murl"}
+ENCURTADORES = ("amzn.to", "a.co", "meli.la", "mercadolivre.com/sec", "shope.ee", "s.shopee.com.br",
+                "s.click.aliexpress.com", "bit.ly", "tinyurl.com", "magalu.lu", "divulgador.magalu.com")
+
+
+def limpa_link(url: str, seguir: bool = True) -> str:
+    """Tira o redirecionador e os parâmetros de afiliado/rastreio, deixando o link do produto na loja."""
+    for _ in range(4):
+        partes = urlsplit(url)
+        host = partes.netloc.lower()
+        embrulho = next((p for h, p in EMBRULHO.items() if host.endswith(h)), None)
+        if embrulho:
+            destino = dict(parse_qsl(partes.query)).get(embrulho)
+            if destino and destino.startswith("http"):
+                url = unquote(destino) if "%3A" in destino[:12] else destino
+                continue
+        if seguir and any((host + partes.path).startswith(e) or host == e for e in ENCURTADORES):
+            try:  # link encurtado: segue os redirecionamentos HTTP até a loja
+                r = navegador.get(url, timeout=20, allow_redirects=True, **IMITAR)
+                if r.url and r.url != url:
+                    url = r.url
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        break
+    partes = urlsplit(url)
+    host, caminho = partes.netloc.lower(), partes.path
+    if "amazon." in host:
+        m = re.search(r"/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})", caminho)
+        if m:
+            return f"https://{partes.netloc}/dp/{m.group(1)}"
+    if "magazineluiza.com.br" in host and "/divulgador/oferta/" in caminho:
+        caminho = caminho.replace("/divulgador/oferta/", "/p/")  # loja do divulgador -> página do produto
+    if "shopee." in host:  # o produto está todo no caminho; a query é só rastreio
+        return urlunsplit((partes.scheme, partes.netloc, caminho, "", ""))
+    query = urlencode([(k, v) for k, v in parse_qsl(partes.query, keep_blank_values=True) if not RASTREIO.match(k)])
+    return urlunsplit((partes.scheme, partes.netloc, caminho, query, ""))
+
+
+def link_da_loja(o: Oferta) -> str:
+    """Link direto do produto. No Promobit, o botão leva a /Redirect/to/<id>/, uma página que manda para a
+    loja por JavaScript; o destino está nela. Nas outras fontes o link da loja não fica acessível ao robô."""
+    if o.fonte != "Promobit":
+        return ""
+    pagina = baixa(f"https://www.promobit.com.br/Redirect/to/{o.id}/")
+    m = re.search(r"\bl\s*=\s*'(https?://[^']+)'", pagina)
+    if not m:
+        return ""
+    limpo = limpa_link(html.unescape(m.group(1)))
+    partes = urlsplit(limpo)
+    # seleção do próprio Promobit ou vitrine do afiliado (ex.: mercadolivre.com.br/social/promobit) não é produto
+    if "promobit.com.br" in partes.netloc or re.search(r"(?i)/social/|promobit", partes.path):
+        return ""
+    return limpo
 
 
 def gatry_lista(sopa: BeautifulSoup) -> list[Oferta]:
@@ -548,6 +626,76 @@ def gemini(o: Oferta, estado: dict, agora: datetime, extra: str = "") -> dict:
     raise SemIA(ultimo)
 
 
+# ------------------------------------------------------------- DeepSeek (comparação)
+COMP = CFG.get("comparacao") or {}
+PRECOS = CFG.get("precos_ia") or {}
+
+
+def custo_gemini(uso: dict, agora: datetime) -> float:
+    """US$ de uma chamada. Raciocínio é cobrado como saída; a pesquisa do Google é grátis até 5.000/mês."""
+    p = PRECOS.get("gemini") or {}
+    if p.get("a_partir_de") and agora.date().isoformat() >= p["a_partir_de"]["data"]:
+        p = dict(p, **p["a_partir_de"])
+    return (uso.get("entrada", 0) * p.get("entrada", 0)
+            + (uso.get("saida", 0) + uso.get("pensamento", 0)) * p.get("saida", 0)) / 1e6
+
+
+def pico_deepseek(agora: datetime) -> bool:
+    """Horário de pico do DeepSeek (preço dobra): 01h–04h e 06h–10h UTC, de segunda a sexta."""
+    u = agora.astimezone(timezone.utc)
+    return u.weekday() < 5 and (1 <= u.hour < 4 or 6 <= u.hour < 10)
+
+
+def custo_deepseek(uso: dict, agora: datetime) -> float:
+    p = PRECOS.get("deepseek") or {}
+    fator = 2 if pico_deepseek(agora) else 1
+    return fator * (uso.get("entrada", 0) * p.get("entrada", 0) + uso.get("cache", 0) * p.get("entrada_cache", 0)
+                    + uso.get("saida", 0) * p.get("saida", 0)) / 1e6
+
+
+def deepseek(o: Oferta, agora: datetime, extra: str, var: dict) -> dict:
+    """Mesma pergunta do Gemini, no DeepSeek (API no formato Messages), com a pesquisa na web do próprio
+    DeepSeek. Com raciocínio ligado ele faz a "pesquisa com raciocínio" (várias buscas antes de responder)."""
+    chave = os.getenv("DEEPSEEK_API_KEY")
+    if not chave:
+        raise SemIA("sem DEEPSEEK_API_KEY")
+    pensar = var.get("pensar", True)
+    corpo = {"model": var.get("modelo", "deepseek-flash"), "max_tokens": var.get("max_tokens", 16000),
+             "system": INSTRUCOES,
+             "messages": [{"role": "user", "content": descreve(o, agora) + (f"\n\n{extra}" if extra else "")}],
+             "thinking": {"type": "enabled" if pensar else "disabled"}}
+    if var.get("pesquisa", True):
+        corpo["tools"] = [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]
+    r = requests.post("https://api.deepseek.com/anthropic/v1/messages", json=corpo, timeout=150,
+                      headers={"x-api-key": chave, "anthropic-version": "2023-06-01",
+                               "Content-Type": "application/json"})
+    if r.status_code in (401, 403):
+        raise SemIA(f"o DeepSeek recusou a chave (HTTP {r.status_code})")
+    if r.status_code == 402:
+        raise SemIA("acabou o saldo do DeepSeek (HTTP 402)")
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code} {r.text[:160]}")
+    d = r.json()
+    texto = "".join(b.get("text", "") for b in d.get("content") or [] if b.get("type") == "text")
+    dados = extrai_json(texto)
+    if not dados or "veredito" not in dados or "nota" not in dados:
+        raise RuntimeError(f"resposta sem o JSON pedido: {texto[:120]!r}")
+    try:
+        dados["nota"] = int(round(float(dados["nota"])))
+    except (TypeError, ValueError):
+        raise RuntimeError(f"nota inválida: {dados.get('nota')!r}") from None
+    u = d.get("usage") or {}
+    ferramentas = u.get("server_tool_use") or {}
+    uso = {"entrada": u.get("input_tokens", 0), "cache": u.get("cache_read_input_tokens", 0),
+           "saida": u.get("output_tokens", 0), "pensamento": 0,
+           "buscas": ferramentas.get("web_search_requests") or ferramentas.get("tool_search") or 0,
+           "raciocinio": "ligado" if pensar else "desligado"}
+    dados["_modelo"] = corpo["model"]
+    dados["_uso"] = uso
+    dados["_custo"] = custo_deepseek(uso, agora)
+    return dados
+
+
 def nota_de_aviso(veredito: str) -> int:
     """Bug tem régua própria: a IA dá nota menor a bug absurdo porque a loja tende a cancelar, mas pedir não custa
     nada e é justamente o que o grupo quer ver. Promoção segue a nota mínima normal."""
@@ -556,19 +704,25 @@ def nota_de_aviso(veredito: str) -> int:
     return CFG.get("nota_minima", 7)
 
 
-def analisa(o: Oferta, estado: dict, agora: datetime, teste: bool = False) -> dict:
+def fluxo(chama, agora: datetime, teste: bool, log, ao_usar=None) -> dict:
     """Uma análise; se ela disser "bug provável" com nota para aviso, pede uma segunda opinião.
 
     O modelo varia de uma chamada para outra (depende do que a pesquisa encontra). Como bug é o aviso mais
     sério e é raro, ele só vai como bug se as duas análises concordarem; senão fica a mais conservadora.
+    A mesma regra vale para qualquer IA (Gemini ou as que rodam na comparação).
     """
+    custo = 0.0
+
     def uma(extra: str = "") -> dict:
-        r = gemini(o, estado, agora, extra)
+        nonlocal custo
+        r = chama(extra)
         u = r.get("_uso") or {}
-        conta_uso(estado, agora, u)
-        print(f"  [IA {r.get('_modelo')}] {r['veredito']} {r['nota']}/10 | {r.get('resumo', '')[:120]}")
-        print(f"      tokens: entrada {u.get('entrada')} (cache {u.get('cache')}), saída {u.get('saida')}, "
-              f"raciocínio {u.get('pensamento')} [{u.get('raciocinio')}], buscas {u.get('buscas')}")
+        if ao_usar:
+            ao_usar(u)
+        custo += r.get("_custo", 0.0)
+        log(f"  [IA {r.get('_modelo')}] {r['veredito']} {r['nota']}/10 | {r.get('resumo', '')[:120]}")
+        log(f"      tokens: entrada {u.get('entrada')} (cache {u.get('cache')}), saída {u.get('saida')}, "
+            f"raciocínio {u.get('pensamento')} [{u.get('raciocinio')}], buscas {u.get('buscas')}")
         return r
 
     minima = CFG.get("nota_minima_bug", CFG.get("nota_minima", 7))
@@ -578,13 +732,178 @@ def analisa(o: Oferta, estado: dict, agora: datetime, teste: bool = False) -> di
         b = uma(SEGUNDA_CHECAGEM)  # contraprova: a mesma pergunta repetida tende a repetir a resposta
         if b["veredito"] == "bug_provavel" and b["nota"] >= minima:
             a["nota"] = min(a["nota"], b["nota"])
-            print(f"  [2ª opinião] confirmou o bug (nota final {a['nota']})")
+            log(f"  [2ª opinião] confirmou o bug (nota final {a['nota']})")
         else:
-            print(f"  [2ª opinião] discordou ({b['veredito']} {b['nota']}/10): fica a mais conservadora")
+            log(f"  [2ª opinião] discordou ({b['veredito']} {b['nota']}/10): fica a mais conservadora")
             a = b if b["nota"] <= a["nota"] or b["veredito"] != "bug_provavel" else a
             if a["veredito"] == "bug_provavel":
                 a["nota"] = min(a["nota"], minima - 1)
+    a["_custo_total"] = custo
     return a
+
+
+def variantes_sombra(estado: dict, agora: datetime) -> list[dict]:
+    """IAs que analisam a mesma oferta só para comparação (não decidem nada)."""
+    if not COMP.get("ativa") or not os.getenv("DEEPSEEK_API_KEY"):
+        return []
+    if COMP.get("ate") and agora.date().isoformat() > COMP["ate"]:
+        return []
+    if estado.get("deepseek_sem_saldo") == agora.date().isoformat():
+        return []
+    dia = (estado.get("sombra_dia") or {})
+    hoje = agora.date().isoformat()
+    teto = COMP.get("max_por_dia", 80)
+    return [v for v in COMP.get("deepseek") or []
+            if dia.get("dia") != hoje or dia.get(v["nome"], 0) < teto]
+
+
+def analisa(o: Oferta, estado: dict, agora: datetime, teste: bool = False) -> dict:
+    """Análise do Gemini (é ela que decide). Se a comparação estiver ligada, o DeepSeek analisa a mesma oferta
+    ao mesmo tempo, só para registro: o resultado fica no estado e vai no relatório diário."""
+    sombras = variantes_sombra(estado, agora)
+    logs: dict[str, list[str]] = {v["nome"]: [] for v in sombras}
+    ex = ThreadPoolExecutor(max_workers=len(sombras)) if sombras else None
+    futuros = {}
+    for v in sombras:
+        futuros[v["nome"]] = ex.submit(fluxo, lambda extra, v=v: deepseek(o, agora, extra, v), agora, teste,
+                                       logs[v["nome"]].append)
+    try:
+        a = fluxo(lambda extra: com_custo_gemini(gemini(o, estado, agora, extra), agora), agora, teste, print,
+                  ao_usar=lambda u: conta_uso(estado, agora, u))
+    except BaseException:
+        if ex:
+            ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    if not sombras:
+        return a
+    resultados = {}
+    limite = time.monotonic() + COMP.get("espera_segundos", 150)
+    for nome, fut in futuros.items():
+        try:
+            resultados[nome] = fut.result(timeout=max(0.0, limite - time.monotonic()))
+        except TempoEsgotado:
+            resultados[nome] = {"erro": "demorou demais"}
+        except SemIA as e:
+            resultados[nome] = {"erro": str(e)}
+            if "saldo" in str(e):
+                estado["deepseek_sem_saldo"] = agora.date().isoformat()
+        except Exception as e:  # noqa: BLE001  (a comparação nunca atrapalha o caçador)
+            resultados[nome] = {"erro": f"{type(e).__name__}: {str(e)[:120]}"}
+        for linha in logs[nome]:
+            print(linha.replace("  [IA ", f"  [{nome}] [IA ", 1))
+        if "erro" in resultados[nome]:
+            print(f"  [{nome}] falhou: {resultados[nome]['erro']}")
+    ex.shutdown(wait=False)
+    registra_comparacao(estado, o, a, resultados, agora)
+    a["_sombras"] = resultados
+    return a
+
+
+def com_custo_gemini(r: dict, agora: datetime) -> dict:
+    r["_custo"] = custo_gemini(r.get("_uso") or {}, agora)
+    return r
+
+
+def bom_para_postar(r: dict) -> bool:
+    return r.get("veredito") in VEREDITOS_BONS and r.get("nota", 0) >= nota_de_aviso(r.get("veredito", ""))
+
+
+def resumo_ia(r: dict) -> dict:
+    if "erro" in r:
+        return {"erro": r["erro"]}
+    return {"v": r.get("veredito"), "n": r.get("nota"), "pn": r.get("preco_normal"),
+            "c": round(r.get("_custo_total", 0.0), 6), "r": str(r.get("resumo") or "")[:160]}
+
+
+def registra_comparacao(estado: dict, o: Oferta, a: dict, sombras: dict, agora: datetime) -> None:
+    dia = estado.get("sombra_dia") or {}
+    if dia.get("dia") != agora.date().isoformat():
+        dia = {"dia": agora.date().isoformat()}
+    for nome in sombras:
+        dia[nome] = dia.get(nome, 0) + 1
+    estado["sombra_dia"] = dia
+    lista = estado.setdefault("comparacao", [])
+    lista.append({"t": agora.isoformat(), "titulo": o.titulo[:90], "preco": o.preco, "fonte": o.fonte,
+                  "url": o.url, "ia": {"Gemini": resumo_ia(a), **{n: resumo_ia(r) for n, r in sombras.items()}}})
+    limite = (agora - timedelta(days=COMP.get("dias", 7))).isoformat()
+    estado["comparacao"] = [c for c in lista if c["t"] >= limite][-800:]
+
+
+def reais(usd: float) -> str:
+    """Custo em reais, aproximado (cotação do dólar no cacador.json)."""
+    return f"~{brl(usd * COMP.get('cotacao_dolar', 5.1))}"
+
+
+def relatorio_comparacao(registros: list[dict], titulo: str) -> str:
+    """Resumo para você: custo de cada IA e onde o DeepSeek discordou do Gemini."""
+    pares = [r for r in registros if "erro" not in r["ia"].get("Gemini", {"erro": 1})]
+    nomes = sorted({n for r in pares for n in r["ia"] if n != "Gemini"})
+    linhas = [f"<b>📊 {esc(titulo)}</b>", esc(f"{len(pares)} ofertas analisadas pelo Gemini nesse período.")]
+    if not pares or not nomes:
+        return "\n".join(linhas + [esc("Nenhuma comparação ainda (confira o secret DEEPSEEK_API_KEY).")])
+    linhas += ["", "<b>Custo das mesmas análises</b>"]
+    for nome in ["Gemini"] + nomes:
+        ok = [r for r in pares if "erro" not in r["ia"].get(nome, {"erro": 1})]
+        total = sum(r["ia"][nome]["c"] for r in ok)
+        media = total / len(ok) if ok else 0
+        linhas.append(esc(f"• {nome}: {reais(total)} em {len(ok)} análises ({reais(media * 100)} a cada 100)"))
+    linhas += ["", "<b>Concordância com o Gemini</b>"]
+    divergencias = []
+    for nome in nomes:
+        ok = [r for r in pares if "erro" not in r["ia"].get(nome, {"erro": 1})]
+        erros = len([r for r in pares if nome in r["ia"] and "erro" in r["ia"][nome]])
+        if not ok:
+            linhas.append(esc(f"• {nome}: sem resultado ({erros} erro(s))"))
+            continue
+        g = lambda r: r["ia"]["Gemini"]  # noqa: E731
+        mesma_decisao = sum(bom_para_postar({"veredito": g(r)["v"], "nota": g(r)["n"]})
+                            == bom_para_postar({"veredito": r["ia"][nome]["v"], "nota": r["ia"][nome]["n"]})
+                            for r in ok)
+        mesmo_veredito = sum(g(r)["v"] == r["ia"][nome]["v"] for r in ok)
+        dif = sum(abs((g(r)["n"] or 0) - (r["ia"][nome]["n"] or 0)) for r in ok) / len(ok)
+        linhas.append(esc(f"• {nome}: mesma decisão de postar em {mesma_decisao}/{len(ok)} "
+                          f"({100 * mesma_decisao // len(ok)}%), mesmo veredito em {mesmo_veredito}/{len(ok)}, "
+                          f"nota diferente em {dif:.1f} ponto(s) na média".replace(".", ",")
+                          + (f", {erros} erro(s)" if erros else "")))
+        for r in ok:
+            if (bom_para_postar({"veredito": g(r)["v"], "nota": g(r)["n"]})
+                    != bom_para_postar({"veredito": r["ia"][nome]["v"], "nota": r["ia"][nome]["n"]})):
+                divergencias.append(r)
+    vistos, itens = set(), []
+    for r in divergencias:
+        if r["t"] + r["titulo"] in vistos:
+            continue
+        vistos.add(r["t"] + r["titulo"])
+        notas = " | ".join(f"{n} {r['ia'][n].get('n', '?')} ({r['ia'][n].get('v', 'erro')})"
+                           for n in ["Gemini"] + nomes if n in r["ia"])
+        itens.append(f'• <a href="{html.escape(r["url"])}">{esc(r["titulo"][:60])}</a> '
+                     f'{esc(brl(r["preco"]) or "")}\n  {esc(notas)}')
+    if itens:
+        linhas += ["", f"<b>Onde discordaram sobre postar ({len(itens)})</b>"] + itens[-8:]
+    return "\n".join(linhas)
+
+
+def comparacao_unica(o: Oferta, a: dict) -> str:
+    """No modo teste: as notas de cada IA para a mesma oferta, lado a lado."""
+    linhas = [f"<b>🐋 Comparação das IAs (teste)</b>", esc(f"{o.titulo[:80]} — {brl(o.preco) or 'sem preço'}"), ""]
+    for nome, r in [("Gemini", a)] + list((a.get("_sombras") or {}).items()):
+        if "erro" in r:
+            linhas.append(esc(f"• {nome}: erro ({r['erro']})"))
+        else:
+            linhas.append(esc(f"• {nome}: {r['veredito']} {r['nota']}/10, normal ~{brl(r.get('preco_normal')) or '?'}, "
+                              f"custo {reais(r.get('_custo_total', 0.0))}"))
+            linhas.append(esc(f"  {str(r.get('resumo') or '')[:200]}"))
+    return "\n".join(linhas)
+
+
+def registros_de_todos(estado: dict) -> list[dict]:
+    """Comparações do caçador + as do radar (o radar guarda no próprio estado)."""
+    registros = list(estado.get("comparacao") or [])
+    try:
+        registros += json.loads(ARQ_RADAR.read_text(encoding="utf-8")).get("comparacao") or []
+    except (OSError, ValueError):
+        pass
+    return sorted(registros, key=lambda r: r["t"])
 
 
 # ------------------------------------------------------------------------ Telegram
@@ -688,9 +1007,12 @@ def mensagem(o: Oferta, a: dict | None, teste: bool = False) -> str:
             linhas.append(esc(f"📡 Radar: {'; '.join(o.motivos)}"))
         if o.vendido_por:
             linhas.append(esc(f"Vendido por {o.vendido_por} (marketplace)"))
-        linhas += ["", f'<a href="{html.escape(o.url)}">Abrir na loja</a>']
-    else:
-        linhas += ["", f'<a href="{html.escape(o.url)}">Abrir no {esc(o.fonte)}</a>']
+    if o.cupom:
+        linhas.append(f"🎟️ Cupom: <code>{esc(o.cupom)}</code>")
+    # link direto do produto na loja quando dá para descobrir (Promobit e radar); senão, o post da fonte
+    direto = o.link_loja or (o.url if o.fonte == "Radar" else "")
+    linhas += ["", f'🔗 <a href="{html.escape(direto or o.url)}">Link</a>'
+               + ("" if direto else esc(f" (post no {o.fonte})"))]
     return "\n".join(linhas)
 
 
@@ -716,6 +1038,11 @@ def main() -> int:
     modo = (sys.argv[1] if len(sys.argv) > 1 else "verificar").lower()
     if modo == "grupo":
         return descobre_grupo()
+    if modo == "comparacao":  # relatório da comparação Gemini x DeepSeek agora, com tudo o que está guardado
+        envia(relatorio_comparacao(registros_de_todos(carrega_estado()),
+                                   f"Gemini × DeepSeek — últimos {COMP.get('dias', 7)} dias (caçador + radar)"),
+              so_para_mim=True)
+        return 0
     SIMULAR = modo == "simulacao"
     teste = modo in ("teste", "simulacao")
     agora = datetime.now(BRT)
@@ -817,7 +1144,15 @@ def main() -> int:
         analisados[chave_titulo(o)] = agora.isoformat()
         bom = a is not None and a["nota"] >= nota_de_aviso(a["veredito"]) and a["veredito"] in VEREDITOS_BONS
         if teste or bom or (a is None and CFG.get("avisar_sem_ia", True) and forte(o)):
+            if CFG.get("link_direto", True) and not o.link_loja:
+                try:
+                    o.link_loja = link_da_loja(o)
+                    print(f"  [link] {o.link_loja or 'sem link direto: vai o do post'}")
+                except Exception as e:  # noqa: BLE001  (sem link direto, vai o do post)
+                    print(f"  [link] não consegui o link da loja: {str(e)[:80]}")
             avisos += envia(mensagem(o, a, teste=teste))
+            if teste and a and a.get("_sombras"):
+                envia(comparacao_unica(o, a), so_para_mim=True)
 
     if modo == "teste":
         envia(esc(checa_gemini(estado)), so_para_mim=True)
@@ -855,6 +1190,13 @@ def main() -> int:
         print(f"IA hoje: {dia['analises']} análises, {dia['entrada']} tokens de entrada, "
               f"{dia['saida'] + dia['pensamento']} de saída (com raciocínio), {dia['buscas']} buscas no Google")
     print(f"\n{avisos} aviso(s) enviado(s)")
+    hoje = agora.date().isoformat()
+    if (COMP.get("ativa") and not teste and agora.hour >= COMP.get("relatorio_hora", 22)
+            and estado.get("relatorio_comparacao") != hoje and os.getenv("DEEPSEEK_API_KEY")):
+        desde = (agora - timedelta(days=1)).isoformat()
+        envia(relatorio_comparacao([r for r in registros_de_todos(estado) if r["t"] >= desde],
+                                   "Gemini × DeepSeek — últimas 24h (caçador + radar)"), so_para_mim=True)
+        estado["relatorio_comparacao"] = hoje
     if not SIMULAR:
         salva_estado(estado, agora)
     return 0

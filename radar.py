@@ -375,6 +375,8 @@ def main() -> int:
         bom = a["nota"] >= c.nota_de_aviso(a["veredito"]) and a["veredito"] in c.VEREDITOS_BONS
         if teste:
             c.envia(c.mensagem(o, a, teste=True), so_para_mim=True)
+            if a.get("_sombras"):
+                c.envia(c.comparacao_unica(o, a), so_para_mim=True)
         elif bom:
             c.envia(c.mensagem(o, a))
 
