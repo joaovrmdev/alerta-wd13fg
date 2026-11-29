@@ -24,5 +24,24 @@
   "nota_minima": 7,
   "nota_minima_bug": 4,
   "max_analises_por_rodada": 6,
-  "avisar_sem_ia": true
+  "avisar_sem_ia": true,
+  "link_direto": true,
+
+  "comparacao": {
+    "ativa": true,
+    "ate": "2026-12-06",
+    "deepseek": [
+      {"nome": "DeepSeek pensando", "modelo": "deepseek-flash", "pensar": true},
+      {"nome": "DeepSeek rápido", "modelo": "deepseek-flash", "pensar": false}
+    ],
+    "max_por_dia": 80,
+    "espera_segundos": 150,
+    "relatorio_hora": 22,
+    "dias": 7,
+    "cotacao_dolar": 5.1
+  },
+  "precos_ia": {
+    "gemini": {"entrada": 0.75, "saida": 3.75, "a_partir_de": {"data": "2027-01-01", "entrada": 1.5, "saida": 7.5}},
+    "deepseek": {"entrada": 0.15, "entrada_cache": 0.003, "saida": 0.6}
+  }
 }
