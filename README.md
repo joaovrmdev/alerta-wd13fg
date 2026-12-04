@@ -158,6 +158,26 @@ Para isso não chegar ao grupo:
 - `nota_minima_bug`: régua própria para bug (4). A IA dá nota baixa a bug absurdo porque a loja tende a
   cancelar, mas pedir não custa nada; a mensagem mostra a chance de a loja honrar. Promoção segue `nota_minima`.
 
+### IA principal: DeepSeek, com regras rígidas (`ia`)
+
+Desde dez/2026 quem decide é o **DeepSeek Flash com raciocínio e pesquisa na web** (`ia.ordem`: DeepSeek e, de
+reserva, o Gemini). Na comparação com o Gemini, foi a versão mais rígida: nunca recomendou o que o Gemini rejeitou
+e barrou 7 de 18 recomendações dele, quase sempre por preço "de" inflado.
+
+A regra é **na dúvida, não avisa** (deixar passar uma promoção boa é aceitável; mandar uma falsa, não):
+
+- o prompt diz que o preço "de" da loja não é evidência, exige o preço normal do mesmo modelo/tamanho/versão
+  numa fonte independente (sem isso, nota máxima 6) e pede um resumo com números, nada de "excelente oportunidade";
+- **2ª opinião cética** antes de qualquer aviso (`segunda_opiniao_promocao`, além da de bug): se a segunda
+  análise discordar, não vai; se concordar, fica a menor nota;
+- **trava da faixa do Promobit** (`faixa_max_acima_pct`: 30): "promoção muito boa" com preço 30%+ acima do menor
+  já registrado vira "promoção normal";
+- **sem IA** (sem chave ou sem saldo nas duas), nada vai para o grupo: os candidatos fortes chegam só para você;
+- uma vez por dia o caçador confere o saldo do DeepSeek e avisa você abaixo de `aviso_saldo_usd` (US$ 1).
+
+Cada oferta custa uns R$ 0,03 (duas chamadas quando vai para o grupo); no horário de pico do DeepSeek
+(22h–1h e 3h–7h em dias úteis) custa o dobro. O teto de `max_analises_por_dia` conta chamadas.
+
 ### Comparação Gemini × DeepSeek (`comparacao`)
 
 Para decidir se vale trocar de IA, o DeepSeek pode analisar **as mesmas ofertas** que o Gemini, ao mesmo tempo
