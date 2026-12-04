@@ -27,8 +27,16 @@
   "avisar_sem_ia": true,
   "link_direto": true,
 
+  "ia": {
+    "ordem": ["deepseek", "gemini"],
+    "deepseek": {"nome": "DeepSeek", "modelo": "deepseek-flash", "pensar": true},
+    "segunda_opiniao_promocao": true,
+    "faixa_max_acima_pct": 30,
+    "aviso_saldo_usd": 1.0
+  },
+
   "comparacao": {
-    "ativa": true,
+    "ativa": false,
     "ate": "2026-12-06",
     "deepseek": [
       {"nome": "DeepSeek pensando", "modelo": "deepseek-flash", "pensar": true},
